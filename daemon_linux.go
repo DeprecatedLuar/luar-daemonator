@@ -5,6 +5,7 @@ package daemoninator
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"syscall"
@@ -12,6 +13,7 @@ import (
 
 // Stop stops the daemon and all its children, then cleans up PID file.
 // Sends SIGTERM to process tree.
+// Falls back to pgrep if no PID file exists (handles manual starts).
 func (d *Daemon) Stop() error {
 	pid, err := d.getPID()
 	if err != nil {
@@ -19,7 +21,8 @@ func (d *Daemon) Stop() error {
 	}
 
 	if pid == 0 {
-		return errors.New("daemon not running")
+		// No PID file - try finding by process name
+		return d.stopByName()
 	}
 
 	// Kill process tree with SIGTERM
@@ -29,6 +32,50 @@ func (d *Daemon) Stop() error {
 
 	// Clean up PID file
 	d.removePID()
+	return nil
+}
+
+// stopByName finds and stops all processes matching AppName.
+// Used when no PID file exists (manual/debug starts).
+func (d *Daemon) stopByName() error {
+	// Use pgrep -x for exact process name match
+	cmd := exec.Command("pgrep", "-x", d.AppName)
+	output, err := cmd.Output()
+	if err != nil {
+		// pgrep returns exit code 1 if no processes found
+		if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 1 {
+			return errors.New("daemon not running")
+		}
+		return errors.New("failed to search for process: " + err.Error())
+	}
+
+	// Parse PIDs from output (one per line)
+	pidStrs := strings.Split(strings.TrimSpace(string(output)), "\n")
+	if len(pidStrs) == 0 || pidStrs[0] == "" {
+		return errors.New("daemon not running")
+	}
+
+	// Kill all found processes
+	var errs []error
+	for _, pidStr := range pidStrs {
+		pid, err := strconv.Atoi(pidStr)
+		if err != nil {
+			continue
+		}
+
+		if err := d.killTree(pid, syscall.SIGTERM); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	if len(errs) > 0 {
+		msg := "errors stopping processes"
+		for _, e := range errs {
+			msg += "; " + e.Error()
+		}
+		return errors.New(msg)
+	}
+
 	return nil
 }
 
