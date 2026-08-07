@@ -46,8 +46,7 @@ func (d *Daemon) Stop() error {
 	}
 
 	if d.waitForRelease(d.StopTimeout) {
-		d.removePID()
-		return nil
+		return d.confirmStopped(pid)
 	}
 
 	if err := signalGroup(pid, syscall.SIGKILL); err != nil {
@@ -55,11 +54,43 @@ func (d *Daemon) Stop() error {
 	}
 
 	if d.waitForRelease(killVerifyTimeout) {
-		d.removePID()
-		return nil
+		return d.confirmStopped(pid)
 	}
 
-	return errors.New("daemon did not stop: PID " + strconv.Itoa(pid) + " still alive")
+	// The lock was never observed released, even after SIGKILL - either
+	// PID is genuinely unkillable (rare), or something is respawning it
+	// faster than we can poll (a supervisor with ~zero restart delay).
+	// Either way the lock is currently held, possibly by a different PID
+	// than the one we signaled, so don't assert liveness of a specific
+	// PID that may already be dead.
+	return errors.New("daemon did not stop: lock still held after signaling PID " + strconv.Itoa(pid))
+}
+
+// confirmStopped is called once the lock has been observed released. It
+// watches for RestartWatch to see whether a supervisor re-acquires it
+// (i.e. restarts the daemon) before declaring success - manager-agnostic,
+// since re-acquisition of the flock is ground truth regardless of what
+// relaunched the process.
+func (d *Daemon) confirmStopped(pid int) error {
+	if d.RestartWatch > 0 && d.waitForReacquire(d.RestartWatch) {
+		return errors.New("daemon was restarted by a supervisor: PID " +
+			strconv.Itoa(pid) + " was stopped, but something relaunched it - stop it there")
+	}
+	d.removePID()
+	return nil
+}
+
+// waitForReacquire polls IsRunning for window, returning whether the lock
+// was re-acquired by another process.
+func (d *Daemon) waitForReacquire(window time.Duration) bool {
+	deadline := time.Now().Add(window)
+	for time.Now().Before(deadline) {
+		if d.IsRunning() {
+			return true
+		}
+		time.Sleep(stopPollInterval)
+	}
+	return d.IsRunning()
 }
 
 // waitForRelease polls IsRunning until the lock is released or timeout
@@ -78,10 +109,13 @@ func (d *Daemon) waitForRelease(timeout time.Duration) bool {
 }
 
 // signalGroup sends sig to the process group led by pid, falling back to
-// signaling pid directly if it is not a group leader.
+// signaling pid directly if it is not a group leader. A foreground daemon
+// (no Setsid) is a group leader only by accident of how it was launched
+// (e.g. a shell background job), so the fallback is the common path, not
+// an edge case - any error from the group kill, including ESRCH, must
+// fall through to it rather than being read as "already delivered".
 func signalGroup(pid int, sig syscall.Signal) error {
-	err := syscall.Kill(-pid, sig)
-	if err == nil || err == syscall.ESRCH {
+	if err := syscall.Kill(-pid, sig); err == nil {
 		return nil
 	}
 	if err := syscall.Kill(pid, sig); err != nil && err != syscall.ESRCH {

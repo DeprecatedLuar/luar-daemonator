@@ -15,8 +15,9 @@ import (
 )
 
 const (
-	pidFilePerm        = 0644
-	defaultStopTimeout = 5 * time.Second
+	pidFilePerm         = 0644
+	defaultStopTimeout  = 5 * time.Second
+	defaultRestartWatch = 1 * time.Second
 )
 
 // Daemon manages daemon lifecycle: run, stop, query.
@@ -27,6 +28,14 @@ type Daemon struct {
 	// StopTimeout bounds how long Stop waits for a graceful SIGTERM exit
 	// before escalating to SIGKILL. Defaults to 5s.
 	StopTimeout time.Duration
+
+	// RestartWatch bounds how long Stop watches, after the lock is
+	// confirmed released, for a supervisor re-acquiring it (i.e.
+	// restarting the daemon). If it does, Stop reports an honest error
+	// instead of false success. Zero disables the watch. Defaults to 1s.
+	// This is a heuristic, not a proof: a supervisor slower than the
+	// window is missed.
+	RestartWatch time.Duration
 
 	pidFile string
 	// lockFile holds the fd for the flock acquired by Run, for the life of
@@ -39,7 +48,7 @@ type Daemon struct {
 // New creates a new Daemon manager.
 // Runtime files live at $XDG_RUNTIME_DIR/{appName}.* or /tmp/{appName}-{uid}.*
 func New(appName string) *Daemon {
-	d := &Daemon{AppName: appName, StopTimeout: defaultStopTimeout}
+	d := &Daemon{AppName: appName, StopTimeout: defaultStopTimeout, RestartWatch: defaultRestartWatch}
 	d.pidFile = d.computePIDFile()
 	return d
 }
