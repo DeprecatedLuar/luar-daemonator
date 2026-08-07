@@ -25,7 +25,9 @@ d.IsRunning() bool                            // non-destructive lock probe
 d.PID() (int, bool)                           // PID of the running daemon, if any
 d.RuntimePath(ext string) string              // sibling runtime file, e.g. ".sock"
 
-d.StopTimeout  // how long Stop waits for graceful exit before SIGKILL (default 5s)
+d.StopTimeout    // how long Stop waits for graceful exit before SIGKILL (default 5s)
+d.RestartWatch   // how long Stop watches for a supervisor restart before
+                 // declaring success (default 1s, zero disables)
 ```
 
 ## Usage
@@ -75,9 +77,13 @@ before `Run` returns, this is automatic.
   passed context, runs your function, and releases the lock when it
   returns - by any path.
 - `Stop` verifies `/proc/<pid>/comm` matches the app name before signaling
-  anything, SIGTERMs the process group, polls the lock up to `StopTimeout`,
-  and escalates to SIGKILL if the process ignores it. It never returns nil
-  while the daemon is alive, and never deletes state on a failed stop.
+  anything, SIGTERMs the process group (falling back to the bare PID if
+  the daemon isn't a group leader, which foreground daemons never are by
+  default), polls the lock up to `StopTimeout`, and escalates to SIGKILL
+  if the process ignores it. Once the lock is released, it watches for
+  `RestartWatch` in case a supervisor relaunches the daemon, and reports
+  that honestly instead of false success. It never returns nil while the
+  daemon is alive, and never deletes state on a failed stop.
 - Linux only for `Stop`; `IsRunning`/`Run`/`PID`/`RuntimePath` work
   wherever `flock` and signals are available. macOS/Windows `Stop` return
   an explicit "not implemented" error rather than silently no-op'ing.
