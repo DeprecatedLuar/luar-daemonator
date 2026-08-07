@@ -1,30 +1,32 @@
 package daemoninator_test
 
 import (
+	"context"
 	"fmt"
 
 	daemon "github.com/deprecatedluar/luar-daemonator"
 )
 
-// Example of basic daemon lifecycle
+// Example of running the daemon body in the foreground.
+// The service manager (or the user) is responsible for backgrounding this
+// process; Run only owns the lock, PID, and signal handling.
 func ExampleDaemon_basic() {
 	d := daemon.New("myapp")
 
-	// Check if already running
-	if d.IsRunning() {
-		fmt.Println("Already running")
-		return
+	err := d.Run(func(ctx context.Context) error {
+		fmt.Println("Daemon running")
+		<-ctx.Done() // returns on SIGTERM/SIGINT
+		return nil
+	})
+	if err != nil {
+		fmt.Printf("Failed to run: %v\n", err)
 	}
+}
 
-	// Start daemon (forks current process)
-	if err := d.Start(); err != nil {
-		fmt.Printf("Failed to start: %v\n", err)
-		return
-	}
+// Example of stopping a daemon from another process.
+func ExampleDaemon_stop() {
+	d := daemon.New("myapp")
 
-	fmt.Println("Daemon started")
-
-	// Later, stop the daemon
 	if err := d.Stop(); err != nil {
 		fmt.Printf("Failed to stop: %v\n", err)
 		return
@@ -33,20 +35,7 @@ func ExampleDaemon_basic() {
 	fmt.Println("Daemon stopped")
 }
 
-// Example of restart
-func ExampleDaemon_restart() {
-	d := daemon.New("myapp")
-
-	// Restart (stops if running, then starts fresh)
-	if err := d.Restart(); err != nil {
-		fmt.Printf("Failed to restart: %v\n", err)
-		return
-	}
-
-	fmt.Println("Daemon restarted")
-}
-
-// Example of checking daemon status
+// Example of checking daemon status.
 func ExampleDaemon_status() {
 	d := daemon.New("myapp")
 

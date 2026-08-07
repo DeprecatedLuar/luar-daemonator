@@ -1,9 +1,10 @@
 package daemoninator
 
 import (
+	"context"
 	"os"
-	"syscall"
 	"testing"
+	"time"
 )
 
 func TestNew(t *testing.T) {
@@ -34,6 +35,17 @@ func TestPIDFilePath(t *testing.T) {
 	}
 }
 
+func TestRuntimePath(t *testing.T) {
+	os.Setenv("XDG_RUNTIME_DIR", "/run/user/1000")
+	defer os.Unsetenv("XDG_RUNTIME_DIR")
+
+	d := New("test")
+	expected := "/run/user/1000/test.sock"
+	if got := d.RuntimePath(".sock"); got != expected {
+		t.Errorf("expected %s, got %s", expected, got)
+	}
+}
+
 func TestIsRunningNotRunning(t *testing.T) {
 	d := New("test-notrunning")
 	defer d.removePID()
@@ -43,31 +55,80 @@ func TestIsRunningNotRunning(t *testing.T) {
 	}
 }
 
-func TestIsRunningWithStalePID(t *testing.T) {
-	d := New("test-stale")
+func TestRunHoldsLockUntilReturn(t *testing.T) {
+	d := New("test-run-lock")
 	defer d.removePID()
 
-	// Write a stale PID (unlikely to exist)
-	d.writePID(999999)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan error, 1)
 
-	if d.IsRunning() {
-		t.Error("expected IsRunning()=false for stale PID")
+	go func() {
+		done <- d.Run(func(ctx context.Context) error {
+			close(started)
+			<-release
+			return nil
+		})
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run never invoked fn")
 	}
 
-	// Verify PID file was auto-cleaned
-	if _, err := os.Stat(d.pidFile); !os.IsNotExist(err) {
-		t.Error("stale PID file should be removed")
+	if !d.IsRunning() {
+		t.Error("expected IsRunning()=true while Run is active")
+	}
+
+	pid, ok := d.PID()
+	if !ok || pid != os.Getpid() {
+		t.Errorf("expected PID()=(%d,true), got (%d,%v)", os.Getpid(), pid, ok)
+	}
+
+	close(release)
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("Run returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run never returned")
+	}
+
+	if d.IsRunning() {
+		t.Error("expected IsRunning()=false after Run returns")
 	}
 }
 
-func TestIsRunningWithValidPID(t *testing.T) {
-	d := New("test-valid")
+func TestRunRejectsSecondInstance(t *testing.T) {
+	d := New("test-run-second")
 	defer d.removePID()
 
-	// Write our own PID (this process is running)
-	d.writePID(syscall.Getpid())
+	started := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan error, 1)
 
-	if !d.IsRunning() {
-		t.Error("expected IsRunning()=true for valid PID")
+	go func() {
+		done <- d.Run(func(ctx context.Context) error {
+			close(started)
+			<-release
+			return nil
+		})
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run never invoked fn")
 	}
+
+	second := New("test-run-second")
+	if err := second.Run(func(ctx context.Context) error { return nil }); err == nil {
+		t.Error("expected second Run to fail while first holds the lock")
+	}
+
+	close(release)
+	<-done
 }

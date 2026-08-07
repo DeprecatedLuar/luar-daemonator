@@ -1,42 +1,120 @@
-// Package daemoninator provides automatic daemon lifecycle management.
-// Simple API: Start(), Stop(), Restart(), IsRunning()
-// Handles forking, PID files, and process tree termination internally.
+// Package daemoninator provides foreground daemon lifecycle management.
+// A kernel-held flock is the single source of truth for "is it running" -
+// it cannot go stale, so there is no PID file to reconcile by hand.
 package daemoninator
 
 import (
+	"context"
 	"errors"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
 	"syscall"
 )
 
 const (
-	pidFilePerm    = 0644
-	devNullPath    = "/dev/null"
-	signalExists   = syscall.Signal(0) // probe signal: no-op, just checks process existence
-	maxSymlinkHops = 255               // prevent infinite loops on circular symlinks
+	pidFilePerm  = 0644
+	signalExists = syscall.Signal(0) // probe signal: no-op, just checks process existence
 )
 
-// Daemon manages daemon lifecycle: start, stop, restart.
-// All PID file handling is internal.
+// Daemon manages daemon lifecycle: run, stop, query.
+// All lock/PID file handling is internal.
 type Daemon struct {
-	AppName string // Used for PID file name
-	pidFile string // Computed PID file path (internal)
+	AppName string // Used for runtime file names
+
+	pidFile string
+	// lockFile holds the fd for the flock acquired by Run, for the life of
+	// the process. os.File has a GC finalizer that closes the fd (which
+	// releases the flock) once the value becomes unreachable, so this must
+	// stay referenced on the Daemon for as long as the lock should be held.
+	lockFile *os.File
 }
 
 // New creates a new Daemon manager.
-// PID file: $XDG_RUNTIME_DIR/{appName}.pid or /tmp/{appName}-{uid}.pid
+// Runtime files live at $XDG_RUNTIME_DIR/{appName}.* or /tmp/{appName}-{uid}.*
 func New(appName string) *Daemon {
 	d := &Daemon{AppName: appName}
 	d.pidFile = d.computePIDFile()
 	return d
 }
 
-// IsRunning checks if the daemon is currently running.
+// Run acquires the exclusive lock, records the PID, and runs fn with a
+// context that is cancelled on SIGTERM/SIGINT. Acquiring the lock and
+// running the daemon body are one operation, so there is no separate step
+// to forget. The lock releases when Run returns, by any path.
+func (d *Daemon) Run(fn func(context.Context) error) error {
+	file, err := os.OpenFile(d.pidFile, os.O_CREATE|os.O_RDWR, pidFilePerm)
+	if err != nil {
+		return errors.New("failed to open runtime file: " + err.Error())
+	}
+	defer file.Close()
+
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return errors.New("daemon already running")
+	}
+	defer syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+
+	if err := file.Truncate(0); err != nil {
+		return errors.New("failed to truncate runtime file: " + err.Error())
+	}
+	if _, err := file.WriteAt([]byte(strconv.Itoa(os.Getpid())), 0); err != nil {
+		return errors.New("failed to write PID: " + err.Error())
+	}
+
+	d.lockFile = file
+	defer func() { d.lockFile = nil }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	defer signal.Stop(sigCh)
+
+	go func() {
+		select {
+		case <-sigCh:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
+	return fn(ctx)
+}
+
+// IsRunning reports whether the daemon currently holds the lock.
+// Non-destructive: never truncates or writes the runtime file.
 func (d *Daemon) IsRunning() bool {
-	pid, _ := d.getPID()
-	return pid > 0
+	file, err := os.OpenFile(d.pidFile, os.O_RDWR, pidFilePerm)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return true // lock held by someone else
+	}
+	syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+	return false
+}
+
+// PID returns the daemon's PID if it is currently running.
+func (d *Daemon) PID() (int, bool) {
+	if !d.IsRunning() {
+		return 0, false
+	}
+	pid, err := d.readPID()
+	if err != nil || pid == 0 {
+		return 0, false
+	}
+	return pid, true
+}
+
+// RuntimePath returns a sibling runtime file path next to the PID file,
+// e.g. RuntimePath(".sock") -> $XDG_RUNTIME_DIR/{appname}.sock
+func (d *Daemon) RuntimePath(ext string) string {
+	return strings.TrimSuffix(d.pidFile, ".pid") + ext
 }
 
 // computePIDFile returns the PID file path.
@@ -49,15 +127,6 @@ func (d *Daemon) computePIDFile() string {
 	}
 
 	return "/tmp/" + d.AppName + "-" + strconv.Itoa(os.Getuid()) + ".pid"
-}
-
-// writePID writes PID to file
-func (d *Daemon) writePID(pid int) error {
-	pidStr := strconv.Itoa(pid)
-	if err := os.WriteFile(d.pidFile, []byte(pidStr), pidFilePerm); err != nil {
-		return errors.New("failed to write PID file: " + err.Error())
-	}
-	return nil
 }
 
 // readPID reads PID from file without validation
@@ -87,7 +156,8 @@ func (d *Daemon) removePID() error {
 	return nil
 }
 
-// getPID reads and validates PID, auto-cleans stale files
+// getPID reads and validates PID, auto-cleans stale files.
+// Used by Stop() (daemon_linux.go) to find the process to signal.
 func (d *Daemon) getPID() (int, error) {
 	pid, err := d.readPID()
 	if err != nil {
@@ -98,7 +168,6 @@ func (d *Daemon) getPID() (int, error) {
 		return 0, nil
 	}
 
-	// Validate process is alive
 	if err := syscall.Kill(pid, signalExists); err != nil {
 		// Process dead, clean up stale PID
 		d.removePID()
@@ -106,86 +175,4 @@ func (d *Daemon) getPID() (int, error) {
 	}
 
 	return pid, nil
-}
-
-// Start forks the current process as a daemon.
-// Returns error if already running or fork fails.
-func (d *Daemon) Start() error {
-	// Check if already running
-	if d.IsRunning() {
-		return errors.New("daemon already running")
-	}
-
-	// Clean up any stale PID file
-	d.removePID()
-
-	// Get current executable path and resolve symlinks
-	executable, err := os.Executable()
-	if err != nil {
-		return errors.New("failed to get executable path: " + err.Error())
-	}
-
-	executable, err = evalSymlinks(executable)
-	if err != nil {
-		return errors.New("failed to resolve executable path: " + err.Error())
-	}
-
-	// Open /dev/null for stdin/stdout/stderr redirection
-	devNull, err := os.OpenFile(devNullPath, os.O_RDWR, 0)
-	if err != nil {
-		return errors.New("failed to open /dev/null: " + err.Error())
-	}
-	defer devNull.Close()
-
-	// Set up process attributes for daemonization
-	attr := &syscall.ProcAttr{
-		Dir:   "/",
-		Env:   os.Environ(),
-		Files: []uintptr{devNull.Fd(), devNull.Fd(), devNull.Fd()},
-		Sys:   &syscall.SysProcAttr{Setsid: true}, // Detach from terminal
-	}
-
-	// Fork and exec in background
-	pid, err := syscall.ForkExec(executable, []string{executable}, attr)
-	if err != nil {
-		return errors.New("failed to fork daemon: " + err.Error())
-	}
-
-	// Write PID file
-	if err := d.writePID(pid); err != nil {
-		return errors.New("failed to write PID file: " + err.Error())
-	}
-
-	return nil
-}
-
-// Restart stops the daemon if running, then starts it again.
-func (d *Daemon) Restart() error {
-	// Stop if running (ignore error if not running)
-	if d.IsRunning() {
-		if err := d.Stop(); err != nil {
-			return errors.New("failed to stop during restart: " + err.Error())
-		}
-	}
-
-	// Start fresh
-	return d.Start()
-}
-
-// evalSymlinks resolves symlinks in a path (replaces filepath.EvalSymlinks)
-func evalSymlinks(path string) (string, error) {
-	for i := 0; i < maxSymlinkHops; i++ {
-		info, err := os.Lstat(path)
-		if err != nil {
-			return "", err
-		}
-		if info.Mode()&os.ModeSymlink == 0 {
-			return path, nil
-		}
-		path, err = os.Readlink(path)
-		if err != nil {
-			return "", err
-		}
-	}
-	return "", errors.New("too many symlinks")
 }
