@@ -11,6 +11,9 @@ import (
 	"syscall"
 )
 
+// pgrepNoMatchExitCode is the exit code pgrep returns when no process matches.
+const pgrepNoMatchExitCode = 1
+
 // Stop stops the daemon and all its children, then cleans up PID file.
 // Sends SIGTERM to process tree.
 // Falls back to pgrep if no PID file exists (handles manual starts).
@@ -43,7 +46,7 @@ func (d *Daemon) stopByName() error {
 	output, err := cmd.Output()
 	if err != nil {
 		// pgrep returns exit code 1 if no processes found
-		if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 1 {
+		if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == pgrepNoMatchExitCode {
 			return errors.New("daemon not running")
 		}
 		return errors.New("failed to search for process: " + err.Error())
@@ -69,11 +72,13 @@ func (d *Daemon) stopByName() error {
 	}
 
 	if len(errs) > 0 {
-		msg := "errors stopping processes"
+		var msg strings.Builder
+		msg.WriteString("errors stopping processes")
 		for _, e := range errs {
-			msg += "; " + e.Error()
+			msg.WriteString("; ")
+			msg.WriteString(e.Error())
 		}
-		return errors.New(msg)
+		return errors.New(msg.String())
 	}
 
 	return nil
@@ -115,12 +120,13 @@ func (d *Daemon) killRecursive(pid int, sig syscall.Signal) error {
 	}
 
 	if len(errs) > 0 {
-		// Combine errors into single message
-		msg := "errors killing process tree"
+		var msg strings.Builder
+		msg.WriteString("errors killing process tree")
 		for _, e := range errs {
-			msg += "; " + e.Error()
+			msg.WriteString("; ")
+			msg.WriteString(e.Error())
 		}
-		return errors.New(msg)
+		return errors.New(msg.String())
 	}
 
 	return nil

@@ -12,8 +12,10 @@ import (
 )
 
 const (
-	pidFilePerm = 0644
-	devNullPath = "/dev/null"
+	pidFilePerm    = 0644
+	devNullPath    = "/dev/null"
+	signalExists   = syscall.Signal(0) // probe signal: no-op, just checks process existence
+	maxSymlinkHops = 255               // prevent infinite loops on circular symlinks
 )
 
 // Daemon manages daemon lifecycle: start, stop, restart.
@@ -97,7 +99,7 @@ func (d *Daemon) getPID() (int, error) {
 	}
 
 	// Validate process is alive
-	if err := syscall.Kill(pid, 0); err != nil {
+	if err := syscall.Kill(pid, signalExists); err != nil {
 		// Process dead, clean up stale PID
 		d.removePID()
 		return 0, nil
@@ -172,7 +174,7 @@ func (d *Daemon) Restart() error {
 
 // evalSymlinks resolves symlinks in a path (replaces filepath.EvalSymlinks)
 func evalSymlinks(path string) (string, error) {
-	for i := 0; i < 255; i++ { // Prevent infinite loops
+	for i := 0; i < maxSymlinkHops; i++ {
 		info, err := os.Lstat(path)
 		if err != nil {
 			return "", err
