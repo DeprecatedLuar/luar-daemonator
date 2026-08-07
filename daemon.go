@@ -11,17 +11,22 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 const (
-	pidFilePerm  = 0644
-	signalExists = syscall.Signal(0) // probe signal: no-op, just checks process existence
+	pidFilePerm        = 0644
+	defaultStopTimeout = 5 * time.Second
 )
 
 // Daemon manages daemon lifecycle: run, stop, query.
 // All lock/PID file handling is internal.
 type Daemon struct {
 	AppName string // Used for runtime file names
+
+	// StopTimeout bounds how long Stop waits for a graceful SIGTERM exit
+	// before escalating to SIGKILL. Defaults to 5s.
+	StopTimeout time.Duration
 
 	pidFile string
 	// lockFile holds the fd for the flock acquired by Run, for the life of
@@ -34,7 +39,7 @@ type Daemon struct {
 // New creates a new Daemon manager.
 // Runtime files live at $XDG_RUNTIME_DIR/{appName}.* or /tmp/{appName}-{uid}.*
 func New(appName string) *Daemon {
-	d := &Daemon{AppName: appName}
+	d := &Daemon{AppName: appName, StopTimeout: defaultStopTimeout}
 	d.pidFile = d.computePIDFile()
 	return d
 }
@@ -154,25 +159,4 @@ func (d *Daemon) removePID() error {
 		return errors.New("failed to remove PID file: " + err.Error())
 	}
 	return nil
-}
-
-// getPID reads and validates PID, auto-cleans stale files.
-// Used by Stop() (daemon_linux.go) to find the process to signal.
-func (d *Daemon) getPID() (int, error) {
-	pid, err := d.readPID()
-	if err != nil {
-		return 0, err
-	}
-
-	if pid == 0 {
-		return 0, nil
-	}
-
-	if err := syscall.Kill(pid, signalExists); err != nil {
-		// Process dead, clean up stale PID
-		d.removePID()
-		return 0, nil
-	}
-
-	return pid, nil
 }
